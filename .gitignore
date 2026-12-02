@@ -9,8 +9,14 @@ __pycache__/
 *.py[cod]
 .venv/
 
-# Temporary debug / screenshots / traces
+# Temporary debug / screenshots / traces / local release archives
 *.png
+*.jpg
+*.jpeg
+*.zip
 *.etl
 *.xml
 tmp_*
+docs/evidence_screenshots/
+docs/AppleMusic_UNiDAYS_*.txt
+docs/Apple_Bug_Report_*.txt

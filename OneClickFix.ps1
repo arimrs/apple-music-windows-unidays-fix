@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Apple Music (Windows UWP) + UNiDAYS Student Verification One-Click Fix (v1.0.0)
-    Apple Music (Windows 端) + UNiDAYS 学生验证无限跳转一键修复脚本 (v1.0.0)
+    Apple Music (Windows UWP) + UNiDAYS Student Verification One-Click Fix (v1.1.0)
+    Apple Music (Windows 端) + UNiDAYS 学生验证无限跳转一键修复脚本 (v1.1.0)
 
 .DESCRIPTION
     1. Enables WebView2 CDP remote debugging (--remote-debugging-port=9229) temporarily.
@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$VERSION = "1.0.0"
+$VERSION = "1.1.0"
 
 if (-not $Lang) {
     Write-Host "================================================================" -ForegroundColor Cyan
@@ -47,6 +47,7 @@ $Msgs = @{
         CleanUp     = "[5/5] 正在清理临时环境变量与注册表项..."
         Done        = "✅ 修复流程执行完毕！请在 Apple Music 弹出的原生窗口中完成登录确认与支付验证。"
         ErrNoUd     = "❌ 未能获取有效的 ud_s Token，请确认已在浏览器完成 UNiDAYS 验证。"
+        ErrNoPy     = "❌ 未检测到可用的 Python 3，请先从 https://www.python.org/downloads/ 安装 Python 3 后重试。"
     }
     en = @{
         Banner      = "=== Apple Music + UNiDAYS One-Click Fix v$VERSION ==="
@@ -61,6 +62,7 @@ $Msgs = @{
         CleanUp     = "[5/5] Cleaning up temporary environment variables and registry keys..."
         Done        = "✅ Fix completed! Please finish the native Apple Account sign-in and billing verification."
         ErrNoUd     = "❌ Failed to obtain a valid ud_s token. Please complete UNiDAYS verification in your browser."
+        ErrNoPy     = "❌ No working Python 3 installation found. Please install Python 3 from https://www.python.org/downloads/ and retry."
     }
 }[$Lang]
 
@@ -90,18 +92,38 @@ function Extract-UdS([string]$raw) {
 }
 
 $capFile = Join-Path $env:TEMP "am_unidays_itmss_capture.txt"
+$capHelper = Join-Path $env:TEMP "am_unidays_itmss_hook.ps1"
+$itmssRoot = "HKCU:\Software\Classes\itmss"
 $itmssReg = "HKCU:\Software\Classes\itmss\shell\open\command"
+$hadItmssRoot = Test-Path $itmssRoot
 
 try {
     Write-Host "`n$($Msgs.Banner)" -ForegroundColor Green
 
     # 1. Check Python & websocket-client
     Write-Host $Msgs.CheckPy -ForegroundColor Yellow
-    $pyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
-    & $pyCmd -c "import websocket" 2>$null
+    $pyCmd = $null
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    foreach ($candidate in @("py", "python", "python3")) {
+        if (Get-Command $candidate -ErrorAction SilentlyContinue) {
+            & $candidate --version *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $pyCmd = $candidate
+                break
+            }
+        }
+    }
+    if (-not $pyCmd) {
+        $ErrorActionPreference = $prevEap
+        Write-Host $Msgs.ErrNoPy -ForegroundColor Red
+        exit 1
+    }
+    & $pyCmd -c "import websocket" *> $null
     if ($LASTEXITCODE -ne 0) {
         & $pyCmd -m pip install websocket-client --quiet
     }
+    $ErrorActionPreference = $prevEap
 
     # 2. Enable WebView2 CDP & restart AppleMusic.exe
     Write-Host $Msgs.EnableCdp -ForegroundColor Yellow
@@ -118,8 +140,10 @@ try {
     if (-not $token) {
         Write-Host $Msgs.HookItmss -ForegroundColor Yellow
         if (Test-Path $capFile) { Remove-Item $capFile -Force }
+        Set-Content -LiteralPath $capHelper -Value "param([string]`$Uri)`nSet-Content -LiteralPath '$capFile' -Value `$Uri -Encoding UTF8" -Encoding UTF8
         New-Item -Path $itmssReg -Force | Out-Null
-        $hookCmd = "powershell.exe -NoProfile -WindowStyle Hidden -Command `"Set-Content -Path '$capFile' -Value '%1' -Encoding UTF8`""
+        Set-ItemProperty -Path $itmssRoot -Name "URL Protocol" -Value ""
+        $hookCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$capHelper`" `"%1`""
         Set-ItemProperty -Path $itmssReg -Name "(Default)" -Value $hookCmd
 
         $manual = Read-Host $Msgs.PromptUd
@@ -137,7 +161,11 @@ try {
                 Start-Sleep -Milliseconds 500
             }
         }
-        Remove-Item -Path "HKCU:\Software\Classes\itmss\shell" -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $hadItmssRoot) {
+            Remove-Item -Path $itmssRoot -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            Remove-Item -Path "HKCU:\Software\Classes\itmss\shell" -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     if (-not $token) {
@@ -158,7 +186,12 @@ try {
 } finally {
     Write-Host $Msgs.CleanUp -ForegroundColor DarkGray
     Remove-ItemProperty -Path "HKCU:\Environment" -Name "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS" -ErrorAction SilentlyContinue
-    Remove-Item -Path "HKCU:\Software\Classes\itmss\shell" -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $hadItmssRoot) {
+        Remove-Item -Path $itmssRoot -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        Remove-Item -Path "HKCU:\Software\Classes\itmss\shell" -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path $capFile) { Remove-Item $capFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $capHelper) { Remove-Item $capHelper -Force -ErrorAction SilentlyContinue }
     Broadcast-EnvChange
 }

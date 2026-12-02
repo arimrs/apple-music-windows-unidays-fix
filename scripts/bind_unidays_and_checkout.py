@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Apple Music (Windows UWP) + UNiDAYS Student Verification Fix (v1.0.0)
+Apple Music (Windows UWP) + UNiDAYS Student Verification Fix (v1.1.0)
 Binds a verified UNiDAYS `ud_s` token directly inside Apple Music's embedded
 `finance-app` WebView2 using Ember's `service:itunes-bag` (`updateUnidaysStatusSrv`)
 and `Ember.$.ajax` (preserving Apple Storefront / X-Token headers), then triggers
@@ -16,7 +16,8 @@ import urllib.parse
 import urllib.request
 import websocket  # pip install websocket-client
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 I18N = {
     "zh": {
@@ -64,7 +65,7 @@ def wait_for_finance_app_ws(port: int, lang: str, timeout_sec: int = 120) -> str
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(cdp_url, timeout=3) as resp:
+            with LOCAL_OPENER.open(cdp_url, timeout=3) as resp:
                 targets = json.loads(resp.read().decode("utf-8"))
             for t in targets:
                 if t.get("type") == "page" and "finance-app.itunes.apple.com" in t.get("url", ""):
@@ -81,25 +82,38 @@ def wait_for_finance_app_ws(port: int, lang: str, timeout_sec: int = 120) -> str
     raise RuntimeError(msgs["timeout_wv"])
 
 
-def cdp_eval(ws: websocket.WebSocket, req_id: int, expr: str):
-    ws.send(
-        json.dumps(
-            {
-                "id": req_id,
-                "method": "Runtime.evaluate",
-                "params": {"expression": expr, "returnByValue": True, "awaitPromise": True},
-            }
-        )
-    )
+def cdp_call(ws: websocket.WebSocket, req_id: int, method: str, params: dict | None = None):
+    ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
     while True:
         msg = json.loads(ws.recv())
         if msg.get("id") == req_id:
-            if "error" in msg:
-                return {"cdpError": msg["error"]}
-            r = msg.get("result", {})
-            if "exceptionDetails" in r:
-                return {"jsException": r["exceptionDetails"]}
-            return r.get("result", {}).get("value")
+            return msg
+
+
+def cdp_eval(ws: websocket.WebSocket, req_id: int, expr: str):
+    msg = cdp_call(
+        ws,
+        req_id,
+        "Runtime.evaluate",
+        {"expression": expr, "returnByValue": True, "awaitPromise": True},
+    )
+    if "error" in msg:
+        return {"cdpError": msg["error"]}
+    r = msg.get("result", {})
+    if "exceptionDetails" in r:
+        return {"jsException": r["exceptionDetails"]}
+    return r.get("result", {}).get("value")
+
+
+def open_cdp_ws(ws_url: str) -> websocket.WebSocket:
+    ws = websocket.create_connection(
+        ws_url,
+        timeout=20,
+        http_proxy_host=None,
+        suppress_origin=True,
+    )
+    cdp_call(ws, 1, "Runtime.enable")
+    return ws
 
 
 def main() -> int:
@@ -114,12 +128,9 @@ def main() -> int:
     ud_s = extract_ud_s(args.ud_s)
 
     ws_url = wait_for_finance_app_ws(args.port, args.lang)
-    ws = websocket.create_connection(ws_url, timeout=20)
-    req_id = 1
+    ws = open_cdp_ws(ws_url)
+    req_id = 2
     try:
-        ws.send(json.dumps({"id": req_id, "method": "Runtime.enable", "params": {}}))
-        ws.recv()
-        req_id += 1
 
         # Wait until Ember container is initialized
         for _ in range(20):
@@ -182,17 +193,27 @@ def main() -> int:
                 req_id += 1
                 time.sleep(3.0)
                 for _ in range(20):
-                    has_offers = cdp_eval(
-                        ws,
-                        req_id,
-                        """(() => {
-                            if (!window.Ember || !Ember.Namespace) return false;
-                            const app = Ember.Namespace.NAMESPACES.find(n => n && n.__container__);
-                            const ctrl = app && app.__container__.lookup('controller:music/subscribe');
-                            return Boolean(ctrl && ctrl.get('selectedOffer'));
-                        })()""",
-                    )
-                    req_id += 1
+                    try:
+                        has_offers = cdp_eval(
+                            ws,
+                            req_id,
+                            """(() => {
+                                if (!window.Ember || !Ember.Namespace) return false;
+                                const app = Ember.Namespace.NAMESPACES.find(n => n && n.__container__);
+                                const ctrl = app && app.__container__.lookup('controller:music/subscribe');
+                                return Boolean(ctrl && ctrl.get('selectedOffer'));
+                            })()""",
+                        )
+                        req_id += 1
+                    except Exception:
+                        try:
+                            ws.close()
+                        except Exception:
+                            pass
+                        ws_url = wait_for_finance_app_ws(args.port, args.lang, timeout_sec=30)
+                        ws = open_cdp_ws(ws_url)
+                        req_id = 2
+                        has_offers = False
                     if has_offers is True:
                         break
                     time.sleep(1.0)
